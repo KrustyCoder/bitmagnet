@@ -5,3 +5,9 @@
 !test_http.py
 !metadata.hpp
 !metadata_test.cpp
+!webui.hpp
+!webui_test.cpp
+!webui_extra.hpp
+!adaptive_dictionary.hpp
+!crossfiles.hpp
+!adaptive_test.cpp

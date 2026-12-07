@@ -19,6 +19,10 @@ For a separate explicitly authorized network test, set DHT_SEEDS to comma-separa
 
 No torrent payload downloads are requested; libtorrent upload_mode prevents piece requests, and stop_when_ready stops the transfer at the metadata boundary. Discovery samples are obtained by BEP51; one request per second and at most one per endpoint per process; discovered compact nodes expand a bounded frontier. A 32-torrent active limit, 1024 candidate queue, capped seen set, 2 MiB raw metadata limit and 8 MiB target batch bound memory. Frontier exhaustion requires restart or further scheduler work; this is not yet a full long-running DHT routing implementation. IPv6, rescrape, existing blocking policy and data parity are not implemented. The crawler retries a batch in memory on dependency outages, and halts visibly on permanent rejection. It does not yet have a crash-durable spool, graceful drain of all candidates, or a full metrics endpoint. Unacknowledged samples can be lost; do not treat it as a production crawler.
 
+## Native WebUI
+
+The new rewrite serves its search interface as C++-rendered HTML and CSS, without Angular, TypeScript, JavaScript, Node.js or an additional frontend container. Set UI_PASSWORD to an independent random URL-safe password (32–128 characters, e.g. openssl rand -hex 32); open http://127.0.0.1:38080/ui and log in as bitmagnet. Without the password, the interface is disabled. Search, size/file-count filters, hash order, cursor pagination, file details, optional TMDB media details/posters and a separately authenticated administration dashboard are supported. Set ADMIN_PASSWORD for admin access; TMDB_READ_TOKEN and TMDB_POSTERS are optional. Manual TMDB linking is the only new admin write. See [native UI scope and benchmark protocol](webui/README.md). Legacy Angular files remain for rollback; this is not full feature parity.
+
 ## Observability
 
 VictoriaMetrics stores time-series data and VictoriaLogs stores application events. See [observability/README.md](observability/README.md). Set a separate random alphanumeric METRICS_TOKEN of at least 32 characters before starting Compose. The backend's metrics endpoint accepts this token instead of the ingestion token when configured. The crawler exposes its own metrics on port 9101 without publishing that port to the host. A Vector log shipper uses Docker's Fluentd forward driver, disk buffering and VictoriaLogs JSON lines ingestion; no Docker socket mount is needed.
@@ -26,6 +30,10 @@ VictoriaMetrics stores time-series data and VictoriaLogs stores application even
 ## Tokenized metadata index
 
 Fresh deployments default to INDEX_SCHEMA=v2: lossless versioned word IDs and literal fallback for titles and file paths, shared directory prefixes per torrent, binary hashes and column Zstd. The original info bytes remain unmodified in S3. See [metadata encoding and migration](metadata/README.md). Existing nonempty v1 indexes refuse v2 startup rather than silently hide their records; retain INDEX_SCHEMA=v1 until an explicit, verified migration. No automatic migration or deletion is performed.
+
+## Adaptive dictionary and cross-torrent files
+
+INDEX_SCHEMA=v3 enables automatically learned, versioned title and folder tokens on a fresh index. Existing v2 stays the default; nonempty schemas are protected from accidental switches. FILE_MATCH_INDEX=true enables per-file cross-torrent matching. Apply the additive 004 SQL on existing volumes, replay metadata to populate the auxiliary index, and use the file-detail links to find candidate matching files. See [adaptive compression and file matching](metadata/adaptive-crossfiles.md).
 
 ## Contract and durability
 
