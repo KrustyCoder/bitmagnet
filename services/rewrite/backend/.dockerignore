@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!CMakeLists.txt
+!main.cpp
+!test_http.py
+!metadata.hpp
+!metadata_test.cpp
