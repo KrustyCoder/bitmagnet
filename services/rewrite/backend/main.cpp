@@ -21,6 +21,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <csignal>
+#include <sys/resource.h>
+#include <iomanip>
 
 namespace net=boost::asio;
 namespace beast=boost::beast;
@@ -99,19 +101,66 @@ struct ClickHouse:Index{
  std::string search(const std::string& q,const std::string& after,unsigned limit,Deadline d)override{return call("SELECT infohash, name, size_bytes, raw_sha256 FROM torrents FINAL WHERE infohash > {after:String} AND (empty({q:String}) OR positionCaseInsensitiveUTF8(name,{q:String}) > 0) ORDER BY infohash LIMIT {limit:UInt32} FORMAT JSONEachRow",{{"param_q",q},{"param_after",after},{"param_limit",std::to_string(limit)}},"",d);}
 };
 struct Result{unsigned status;std::string body,type="text/plain";};
+// Bounded-cardinality observability; never log metadata, credentials, query strings or URLs.
+std::mutex log_mutex;
+void event_log(const char* level,const char* event,unsigned status=0,uint64_t duration_ms=0,const char* stage=""){
+ std::lock_guard<std::mutex> guard(log_mutex);
+ std::cerr<<j::serialize(j::object{{"level",level},{"event",event},{"message",event},{"status",status},{"duration_ms",duration_ms},{"stage",stage}})<<'\n';
+}
+std::string process_metrics(){
+ struct rusage u{};if(getrusage(RUSAGE_SELF,&u)!=0)return "";
+ double cpu=u.ru_utime.tv_sec+u.ru_utime.tv_usec/1e6+u.ru_stime.tv_sec+u.ru_stime.tv_usec/1e6;
+ return "process_cpu_seconds_total "+std::to_string(cpu)+"\nprocess_max_resident_memory_bytes "+std::to_string(static_cast<uint64_t>(u.ru_maxrss)*1024)+"\n";
+}
+struct RouteMetrics {
+ std::atomic<uint64_t> count{0}, errors{0}, micros{0}, bytes{0};
+ std::atomic<uint64_t> buckets[8]{};
+ void observe(unsigned status,uint64_t us,size_t n){
+  ++count; if(status>=400)++errors;micros+=us;bytes+=n;
+  constexpr uint64_t bounds[]={1000,10000,50000,100000,500000,1000000,5000000,30000000};
+  for(size_t i=0;i<8;++i)if(us<=bounds[i])++buckets[i];
+ }
+ std::string render(const char* route)const{
+  std::string label="{route=\""+std::string(route)+"\"}";
+  std::string out="bitmagnet_rewrite_http_requests_total"+label+" "+std::to_string(count.load())+"\n";
+  out+="bitmagnet_rewrite_http_errors_total"+label+" "+std::to_string(errors.load())+"\n";
+  out+="bitmagnet_rewrite_http_request_bytes_total"+label+" "+std::to_string(bytes.load())+"\n";
+  const char* bounds[]={"0.001","0.01","0.05","0.1","0.5","1","5","30"};
+  for(size_t i=0;i<8;++i)out+="bitmagnet_rewrite_http_duration_seconds_bucket{route=\""+std::string(route)+"\",le=\""+bounds[i]+"\"} "+std::to_string(buckets[i].load())+"\n";
+  out+="bitmagnet_rewrite_http_duration_seconds_bucket{route=\""+std::string(route)+"\",le=\"+Inf\"} "+std::to_string(count.load())+"\n";
+  out+="bitmagnet_rewrite_http_duration_seconds_count"+label+" "+std::to_string(count.load())+"\n";
+  out+="bitmagnet_rewrite_http_duration_seconds_sum"+label+" "+std::to_string(micros.load()/1e6)+"\n";return out;
+ }
+};
 struct Backend{
- Objects& objects;Index& index;std::string auth;std::mutex writer;std::atomic<uint64_t> accepted{0},replayed{0},failed{0};
- Backend(Objects& o,Index& i,std::string token):objects(o),index(i),auth("Bearer "+token){}
+ Objects& objects;Index& index;std::string auth,metrics_auth;std::mutex writer;std::atomic<uint64_t> accepted{0},replayed{0},failed{0};
+ RouteMetrics ingest_metrics,search_metrics;
+ std::atomic<uint64_t> raw_bytes{0};
+ Backend(Objects& o,Index& i,std::string token):objects(o),index(i),auth("Bearer "+token),metrics_auth("Bearer "+setting("METRICS_TOKEN",token.c_str())){}
+ bool matches(const std::string& supplied,const std::string& expected)const{return supplied.size()==expected.size()&&CRYPTO_memcmp(supplied.data(),expected.data(),expected.size())==0;}
  Result route(const std::string& method,const std::string& target,const std::string& authorization,const std::string& body){
+  auto path=target.substr(0,target.find('?'));
+  auto start=Clock::now();auto result=dispatch(method,target,authorization,body);
+  auto us=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count());
+  if(method=="POST"&&path=="/v1/metadata/batch"){
+   ingest_metrics.observe(result.status,us,body.size());
+   event_log(result.status>=500?"error":result.status>=400?"warn":"info","ingest_batch",result.status,us/1000);
+  }else if(method=="GET"&&path=="/v1/torrents"){
+   search_metrics.observe(result.status,us,0);
+   if(result.status>=400)event_log(result.status>=500?"error":"warn","search_request",result.status,us/1000);
+  }
+  return result;
+ }
+ Result dispatch(const std::string& method,const std::string& target,const std::string& authorization,const std::string& body){
   auto sep=target.find('?');auto path=target.substr(0,sep);auto d=Clock::now()+90s;
   if(method=="GET"&&path=="/healthz"){try{index.ping(d);objects.ping(d);return {200,"ok\n"};}catch(...){return {503,"not ready\n"};}}
-  if(authorization.size()!=auth.size()||CRYPTO_memcmp(authorization.data(),auth.data(),auth.size())!=0)return {401,"unauthorized\n"};
+  if(!matches(authorization,method=="GET"&&path=="/metrics"?metrics_auth:auth))return {401,"unauthorized\n"};
   if(method=="POST"&&path=="/v1/metadata/batch"){
    std::vector<Record> rs;try{rs=parse_batch(body);}catch(...){++failed;return {400,"invalid batch\n"};}
    std::unique_lock<std::mutex> lock(writer,std::try_to_lock);if(!lock.owns_lock()){++failed;return {503,"writer busy; retry identical batch\n"};}
-   try{auto known=index.existing(rs,d);for(const auto& r:rs){auto it=known.find(r.id);if(it!=known.end()&&it->second!=r.digest)throw Conflict("hash conflict");}std::vector<Record> fresh;for(auto& r:rs)if(!known.count(r.id)){objects.put(r,d);fresh.push_back(std::move(r));}if(!fresh.empty())index.insert(fresh,d);accepted+=fresh.size();replayed+=rs.size()-fresh.size();return {200,j::serialize(j::object{{"inserted",fresh.size()},{"already_present",rs.size()-fresh.size()}}),"application/json"};}catch(const Conflict&){++failed;return {409,"infohash collision or conflicting raw metadata\n"};}catch(...){++failed;std::cerr<<"ingest dependency failure\n";return {503,"dependency failure; retry identical batch\n"};}
+   const char* stage="index_lookup";try{auto known=index.existing(rs,d);for(const auto& r:rs){auto it=known.find(r.id);if(it!=known.end()&&it->second!=r.digest)throw Conflict("hash conflict");}std::vector<Record> fresh;for(auto& r:rs)if(!known.count(r.id)){stage="object_write";objects.put(r,d);fresh.push_back(std::move(r));}if(!fresh.empty()){stage="index_insert";index.insert(fresh,d);}for(const auto& r:fresh)raw_bytes+=r.raw.size();accepted+=fresh.size();replayed+=rs.size()-fresh.size();return {200,j::serialize(j::object{{"inserted",fresh.size()},{"already_present",rs.size()-fresh.size()}}),"application/json"};}catch(const Conflict&){++failed;return {409,"infohash collision or conflicting raw metadata\n"};}catch(...){++failed;event_log("error","ingest_dependency_failure",503,0,stage);return {503,"dependency failure; retry identical batch\n"};}
   }
-  if(method=="GET"&&path=="/metrics")return {200,"bitmagnet_rewrite_inserted_total "+std::to_string(accepted.load())+"\nbitmagnet_rewrite_replayed_total "+std::to_string(replayed.load())+"\nbitmagnet_rewrite_failed_batches_total "+std::to_string(failed.load())+"\n","text/plain; version=0.0.4"};
+  if(method=="GET"&&path=="/metrics")return {200,"bitmagnet_rewrite_inserted_total "+std::to_string(accepted.load())+"\nbitmagnet_rewrite_replayed_total "+std::to_string(replayed.load())+"\nbitmagnet_rewrite_failed_batches_total "+std::to_string(failed.load())+"\nbitmagnet_rewrite_raw_bytes_inserted_total "+std::to_string(raw_bytes.load())+"\n# TYPE bitmagnet_rewrite_http_duration_seconds histogram\n"+ingest_metrics.render("ingest")+search_metrics.render("search")+process_metrics(),"text/plain; version=0.0.4"};
   if(method=="GET"&&path=="/v1/torrents"){
    std::string q,after;unsigned limit=100;try{auto p=query_params(sep==std::string::npos?"":target.substr(sep+1));q=p["q"];after=p["after"];auto v=p["limit"];if(!v.empty()){if(v.size()>3||v.find_first_not_of("0123456789")!=std::string::npos)throw Bad("invalid limit");limit=static_cast<unsigned>(std::stoul(v));}if(limit<1||limit>200||q.size()>256||utf8(q)!=q||(!after.empty()&&!key_ok(after,20)))throw Bad("invalid query");}catch(...){return {400,"invalid query\n"};}
    try{return {200,index.search(q,after,limit,d),"application/x-ndjson"};}catch(...){return {503,"query failed\n"};}
@@ -123,4 +172,4 @@ struct FakeObjects:Objects{int puts=0;bool fail=false;void put(const Record&,Dea
 struct FakeIndex:Index{Headers rows;int inserts=0;bool fail=false;Headers existing(const std::vector<Record>&,Deadline)override{return rows;}void insert(const std::vector<Record>& rs,Deadline)override{if(fail)throw std::runtime_error("fake");++inserts;for(auto& r:rs)rows[r.id]=r.digest;}std::string search(const std::string&,const std::string&,unsigned,Deadline)override{return "{}\n";}void ping(Deadline)override{}};
 void check(bool yes,const char* s){if(!yes)throw std::runtime_error(s);}
 int self_test(){std::string raw="d4:name7:fixturee",id=sha1(raw);j::object item{{"infohash",id},{"raw_hex",hex(reinterpret_cast<const unsigned char*>(raw.data()),raw.size())},{"name_hex","66697874757265"},{"size_bytes",1}};auto body=j::serialize(j::object{{"version",1},{"records",j::array{item,item}}});check(parse_batch(body).size()==1,"dedup");FakeObjects o;FakeIndex i;Backend b(o,i,"test");auto send=[&](std::string auth="Bearer test"){return b.route("POST","/v1/metadata/batch",auth,body).status;};check(send("")==401,"auth");o.fail=true;check(send()==503&&i.inserts==0,"object failure");o.fail=false;i.fail=true;check(send()==503&&i.rows.empty(),"index failure");i.fail=false;check(send()==200&&i.inserts==1,"insert");auto puts=o.puts;check(send()==200&&i.inserts==1&&o.puts==puts,"replay");i.rows[id]="conflict";check(send()==409,"collision");item["raw_hex"]="6465";check(b.route("POST","/v1/metadata/batch","Bearer test",j::serialize(j::object{{"version",1},{"records",j::array{item}}})).status==400,"wrong hash");check(b.route("GET","/v1/torrents?limit=201","Bearer test","").status==400,"limit");check(b.route("GET","/v1/torrents?q=a%26b","Bearer test","").status==200,"query");check(utf8("\xff")=="\xef\xbf\xbd","utf8");std::cout<<"backend self-test passed\n";return 0;}
-int main(int argc,char** argv){try{if(argc==2&&std::string(argv[1])=="--self-test")return self_test();std::signal(SIGPIPE,SIG_IGN);if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::runtime_error("curl init");auto token=required("INGEST_TOKEN");if(token.size()<32)throw std::runtime_error("token requires 32 characters");S3 s3;s3.init();ClickHouse ch;Backend app(s3,ch,token);int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("socket");int on=1;::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_ANY);auto port=setting("BACKEND_PORT","8080");if(port.empty()||port.size()>5||port.find_first_not_of("0123456789")!=std::string::npos||std::stoul(port)<1||std::stoul(port)>65535)throw std::runtime_error("invalid BACKEND_PORT");addr.sin_port=htons(static_cast<unsigned short>(std::stoul(port)));if(::bind(listener,reinterpret_cast<sockaddr*>(&addr),sizeof addr)<0||::listen(listener,64)<0)throw std::runtime_error("listen failed");std::cerr<<"C++ backend listening on :"<<port<<"\n";std::vector<std::thread> threads;for(int n=0;n<4;++n)threads.emplace_back([&]{for(;;){int fd=::accept(listener,nullptr,nullptr);if(fd<0)continue;try{serve(fd,app);}catch(...){std::cerr<<"connection failed\n";}}});for(auto& t:threads)t.join();return 0;}catch(const std::exception& e){std::cerr<<"backend stopped: "<<e.what()<<"\n";return 1;}}
+int main(int argc,char** argv){try{if(argc==2&&std::string(argv[1])=="--self-test")return self_test();std::signal(SIGPIPE,SIG_IGN);if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::runtime_error("curl init");auto token=required("INGEST_TOKEN");if(token.size()<32)throw std::runtime_error("token requires 32 characters");if(const char* mt=std::getenv("METRICS_TOKEN");mt&&std::string(mt).size()<32)throw std::runtime_error("metrics token requires 32 characters");S3 s3;s3.init();ClickHouse ch;Backend app(s3,ch,token);int listener=::socket(AF_INET,SOCK_STREAM,0);if(listener<0)throw std::runtime_error("socket");int on=1;::setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on);sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_ANY);auto port=setting("BACKEND_PORT","8080");if(port.empty()||port.size()>5||port.find_first_not_of("0123456789")!=std::string::npos||std::stoul(port)<1||std::stoul(port)>65535)throw std::runtime_error("invalid BACKEND_PORT");addr.sin_port=htons(static_cast<unsigned short>(std::stoul(port)));if(::bind(listener,reinterpret_cast<sockaddr*>(&addr),sizeof addr)<0||::listen(listener,64)<0)throw std::runtime_error("listen failed");event_log("info","backend_started");std::vector<std::thread> threads;for(int n=0;n<4;++n)threads.emplace_back([&]{for(;;){int fd=::accept(listener,nullptr,nullptr);if(fd<0)continue;try{serve(fd,app);}catch(...){event_log("error","connection_failed");}}});for(auto& t:threads)t.join();return 0;}catch(const std::exception& e){(void)e;event_log("error","backend_stopped");return 1;}}

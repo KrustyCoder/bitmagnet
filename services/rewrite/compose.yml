@@ -1,4 +1,13 @@
 name: bitmagnet-rewrite
+x-app-logging: &app-logging
+  driver: fluentd
+  options: &app-log-options
+    fluentd-address: "127.0.0.1:24224"
+    fluentd-async: "true"
+    fluentd-buffer-limit: "4096"
+    fluentd-sub-second-precision: "true"
+    mode: non-blocking
+    max-buffer-size: "4m"
 services:
   clickhouse:
     image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.8}
@@ -10,6 +19,7 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./clickhouse/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./observability/clickhouse-metrics.xml:/etc/clickhouse-server/config.d/metrics.xml:ro
     networks: [storage]
     restart: unless-stopped
     ulimits:
@@ -27,11 +37,17 @@ services:
     environment:
       MINIO_ROOT_USER: ${S3_ACCESS_KEY:?set S3 access key}
       MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?set S3 secret key}
+      MINIO_PROMETHEUS_AUTH_TYPE: public
     volumes: [object-data:/data]
     networks: [storage]
     restart: unless-stopped
   backend:
     build: ./backend
+    logging:
+      <<: *app-logging
+      options:
+        <<: *app-log-options
+        tag: backend
     environment:
       CLICKHOUSE_URL: http://clickhouse:8123
       CLICKHOUSE_USER: rewrite
@@ -42,29 +58,78 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3 secret key}
       S3_BUCKET: bitmagnet-raw
       S3_CREATE_BUCKET: "true"
+      METRICS_TOKEN: ${METRICS_TOKEN:?set a separate alphanumeric metrics token of 32+ characters}
       INGEST_TOKEN: ${INGEST_TOKEN:?set a token of at least 32 characters}
     depends_on:
       clickhouse:
         condition: service_healthy
       minio:
         condition: service_started
+      vector:
+        condition: service_started
     ports: ["127.0.0.1:38080:8080"]
-    networks: [storage, ingress]
+    networks: [storage, ingress, observability]
     restart: unless-stopped
   crawler:
     profiles: [crawler]
     build: ./crawler
+    logging:
+      <<: *app-logging
+      options:
+        <<: *app-log-options
+        tag: crawler
     environment:
       DHT_SEEDS: ${DHT_SEEDS:-}
       INGEST_URL: http://backend:8080/v1/metadata/batch
+      METRICS_TOKEN: ${METRICS_TOKEN:?set a separate alphanumeric metrics token of 32+ characters}
       INGEST_TOKEN: ${INGEST_TOKEN:?set a token of at least 32 characters}
-    depends_on: [backend]
-    networks: [ingress]
+    depends_on: [backend, vector]
+    networks: [ingress, observability]
     restart: "no"
+  victoriametrics:
+    image: ${VICTORIAMETRICS_IMAGE:-victoriametrics/victoria-metrics:v1.157.0}
+    command:
+      - -storageDataPath=/victoria-metrics-data
+      - -retentionPeriod=${METRICS_RETENTION:-90d}
+      - -promscrape.config=/etc/victoria/scrape.yml
+      - -storage.minFreeDiskSpaceBytes=1GB
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?set a separate alphanumeric metrics token of 32+ characters}
+    volumes:
+      - metrics-data:/victoria-metrics-data
+      - ./observability/scrape.yml:/etc/victoria/scrape.yml:ro
+    ports: ["127.0.0.1:8428:8428"]
+    networks: [observability, storage]
+    restart: unless-stopped
+  victorialogs:
+    image: ${VICTORIALOGS_IMAGE:-victoriametrics/victoria-logs:v1.55.0}
+    command:
+      - -storageDataPath=/victoria-logs-data
+      - -retentionPeriod=${LOGS_RETENTION:-30d}
+      - -retention.maxDiskSpaceUsageBytes=${LOGS_MAX_DISK_BYTES:-10GB}
+    volumes:
+      - logs-data:/victoria-logs-data
+    ports: ["127.0.0.1:9428:9428"]
+    networks: [observability]
+    restart: unless-stopped
+  vector:
+    image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-debian}
+    command: ["--config", "/etc/vector/vector.yaml"]
+    volumes:
+      - ./observability/vector.yaml:/etc/vector/vector.yaml:ro
+      - vector-data:/var/lib/vector
+    ports: ["127.0.0.1:24224:24224"]
+    depends_on: [victorialogs]
+    networks: [observability]
+    restart: unless-stopped
 networks:
+  observability: {}
   storage:
     internal: true
   ingress: {}
 volumes:
   clickhouse-data: {}
   object-data: {}
+  metrics-data: {}
+  logs-data: {}
+  vector-data: {}

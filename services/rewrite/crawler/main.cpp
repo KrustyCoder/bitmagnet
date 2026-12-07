@@ -19,6 +19,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <memory>
+#include "metrics.hpp"
 
 namespace lt=libtorrent;
 using Clock=std::chrono::steady_clock;
@@ -42,6 +44,7 @@ bool public_v4(const lt::udp::endpoint& ep){
  auto a=x[0],b=x[1];
  return a!=0&&a!=10&&a!=127&&a<224&&!(a==169&&b==254)&&!(a==172&&b>=16&&b<=31)&&!(a==192&&(b==168||b==0||b==2))&&!(a==100&&b>=64&&b<=127)&&!(a==198&&(b==18||b==19||b==51))&&!(a==203&&b==0);
 }
+CrawlerMetrics metrics;
 struct Sender {
  CURL* curl=nullptr;
  curl_slist* headers=nullptr;
@@ -64,8 +67,9 @@ struct Sender {
   auto result=curl_easy_perform(curl);
   if(result==CURLE_OK)curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
   if(result==CURLE_OK&&status==200)return true;
+  ++metrics.ingest_failures;
   if(status>=400&&status<500&&status!=429)throw std::runtime_error("batch permanently rejected: "+std::to_string(status));
-  std::cerr<<"batch retry required, HTTP "<<status<<"\n";
+  std::cerr<<"{\"level\":\"warn\",\"event\":\"batch_retry\",\"message\":\"batch retry required\",\"status\":"<<status<<"}\n";
   return false;
  }
 };
@@ -97,13 +101,16 @@ int main(){
    addNode(lt::udp::endpoint(boost::asio::ip::make_address_v4(item.substr(0,p)),static_cast<unsigned short>(port)));
   }
   if(nodes.empty())throw std::runtime_error("no usable public seed nodes");
+  std::unique_ptr<MetricsServer> metrics_server;
+  if(const char* token=std::getenv("METRICS_TOKEN");token&&*token)metrics_server=std::make_unique<MetricsServer>(metrics,token,9101);
+  std::cerr<<"{\"level\":\"info\",\"event\":\"crawler_started\",\"message\":\"crawler started\"}\n";
   std::map<lt::sha1_hash,Active> active;
   std::map<lt::sha1_hash,Clock::time_point> seen;
   std::deque<lt::sha1_hash> candidates;
   std::vector<std::string> batch;
   std::size_t batchBytes=0;
   auto lastFlush=Clock::now(),nextProbe=Clock::now(),nextPrune=Clock::now();
-  std::uint64_t discovered=0,stored=0,dropped=0,failed=0;
+  auto& discovered=metrics.observations;auto& stored=metrics.acknowledged;auto& dropped=metrics.dropped;auto& failed=metrics.metadata_failures;
   std::random_device rng;
   auto flush=[&](){
    if(batch.empty())return;
@@ -114,8 +121,8 @@ int main(){
     if(stopping)throw std::runtime_error("shutdown with unacknowledged batch");
     std::this_thread::sleep_for(5s);
    }
-   stored+=batch.size();batch.clear();batchBytes=0;lastFlush=Clock::now();
-   std::cerr<<"observations="<<discovered<<" acknowledged_metadata="<<stored<<" queue_drops="<<dropped<<" failed_metadata="<<failed<<"\n";
+   stored+=batch.size();++metrics.batches;metrics.batch_bytes+=body.size();batch.clear();batchBytes=0;metrics.pending=0;lastFlush=Clock::now();
+   std::cerr<<"{\"level\":\"info\",\"event\":\"batch_acknowledged\",\"message\":\"batch acknowledged\",\"observations\":"<<discovered.load()<<",\"acknowledged\":"<<stored.load()<<",\"dropped\":"<<dropped.load()<<",\"metadata_failures\":"<<failed.load()<<"}\n";
   };
   while(!stopping){
    auto now=Clock::now();
@@ -125,7 +132,7 @@ int main(){
      for(const auto& n:sample->nodes())addNode(n.second);
      for(const auto& hash:sample->samples()){
       ++discovered;
-      if(seen.count(hash))continue;
+      if(seen.count(hash)){++metrics.duplicates;continue;}
       if(candidates.size()>=1024||seen.size()>=65536){++dropped;continue;}
       seen.emplace(hash,now+30min);candidates.push_back(hash);
      }
@@ -140,7 +147,7 @@ int main(){
    if(now>=nextProbe&&!nodes.empty()&&candidates.size()<512){
     lt::sha1_hash target;
     for(int i=0;i<20;++i)target.data()[i]=static_cast<char>(rng()&255);
-    session.dht_sample_infohashes(nodes.front(),target);
+    session.dht_sample_infohashes(nodes.front(),target);++metrics.probes;
     nodes.pop_front();nextProbe=now+1s;
    }
    while(active.size()<32&&!candidates.empty()){
@@ -154,7 +161,7 @@ int main(){
     p.flags&=~lt::torrent_flags::auto_managed;
     p.flags&=~lt::torrent_flags::paused;
     lt::error_code ec;
-    auto handle=session.add_torrent(std::move(p),ec);
+    ++metrics.metadata_attempts;auto handle=session.add_torrent(std::move(p),ec);
     if(ec){++failed;continue;}
     active.emplace(hash,Active{handle,now+120s});
    }
@@ -167,7 +174,7 @@ int main(){
      else {
       auto record="{\"infohash\":\""+hex(it->first.data(),20)+"\",\"raw_hex\":\""+hex(info.data(),info.size())+"\",\"name_hex\":\""+hex(name.data(),name.size())+"\",\"size_bytes\":"+std::to_string(ti->total_size())+"}";
       if(batch.size()>=32||batchBytes+record.size()>8*1024*1024)flush();
-      batchBytes+=record.size()+1;batch.push_back(std::move(record));
+      ++metrics.metadata_success;metrics.raw_bytes+=info.size();batchBytes+=record.size()+1;batch.push_back(std::move(record));metrics.pending=batch.size();
      }
      session.remove_torrent(it->second.handle);
      it=active.erase(it);
@@ -175,11 +182,12 @@ int main(){
      ++failed;session.remove_torrent(it->second.handle);it=active.erase(it);
     }else ++it;
    }
+   metrics.active=active.size();metrics.candidates=candidates.size();metrics.frontier=nodes.size();
    if(!batch.empty()&&(batch.size()>=32||now-lastFlush>=2s))flush();
    std::this_thread::sleep_for(100ms);
   }
   flush();
-  if(!active.empty()||!candidates.empty())std::cerr<<"shutdown discarded unacknowledged discovery candidates="<<active.size()+candidates.size()<<"\n";
+  if(!active.empty()||!candidates.empty())std::cerr<<"{\"level\":\"warn\",\"event\":\"shutdown_discarded\",\"message\":\"unacknowledged discovery candidates discarded\",\"count\":"<<active.size()+candidates.size()<<"}\n";
   return 0;
- }catch(const std::exception& e){std::cerr<<"crawler stopped: "<<e.what()<<"\n";return 1;}
+ }catch(const std::exception& e){(void)e;std::cerr<<"{\"level\":\"error\",\"event\":\"crawler_stopped\",\"message\":\"crawler stopped\"}\n";return 1;}
 }

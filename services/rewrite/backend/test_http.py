@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 TOKEN = 'local-test-token-' + 'x'*32
+METRICS_TOKEN = 'local-metrics-token-' + 'y'*32
 ACCESS, SECRET = 'local-access', 'local-secret'
 objects, rows, calls = {}, {}, []
 
@@ -103,7 +104,7 @@ def main():
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     endpoint = '127.0.0.1:' + str(mock.server_port)
-    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN,
+    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN,
                CLICKHOUSE_URL='http://'+endpoint, CLICKHOUSE_USER='user',
                CLICKHOUSE_PASSWORD='password', S3_ENDPOINT=endpoint, S3_TLS='false',
                S3_ACCESS_KEY=ACCESS, S3_SECRET_KEY=SECRET, S3_BUCKET='bucket', S3_REGION='us-east-1')
@@ -142,7 +143,13 @@ def main():
         assert status == 200 and json.loads(result)['infohash'] == infohash
         assert request('/v1/torrents?after='+infohash)[1] == b''
         assert request('/v1/torrents?q=fixture%26more')[1] == b''
-        assert b'bitmagnet_rewrite_replayed_total 1' in request('/metrics')[1]
+        assert request('/metrics')[0] == 401
+        assert request('/v1/torrents', token=METRICS_TOKEN)[0] == 401
+        status, metrics = request('/metrics', token=METRICS_TOKEN)
+        assert status == 200 and b'bitmagnet_rewrite_replayed_total 1' in metrics
+        assert b'bitmagnet_rewrite_http_requests_total{route="ingest"} 3' in metrics
+        assert b'bitmagnet_rewrite_raw_bytes_inserted_total '+str(len(raw)).encode() in metrics
+        assert b'bitmagnet_rewrite_http_duration_seconds_bucket{route="ingest",le="+Inf"} 3' in metrics
         assert len(objects) == len(rows) == 1
         print('HTTP adapter test passed: signed S3, Zstd frame, ClickHouse insert, replay, query, health, metrics')
     finally:

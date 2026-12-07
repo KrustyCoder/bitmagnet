@@ -1,0 +1,59 @@
+data_dir: /var/lib/vector
+sources:
+  docker_forward:
+    type: fluent
+    address: "0.0.0.0:24224"
+  internal_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 15
+transforms:
+  allowed_applications:
+    type: filter
+    inputs: [docker_forward]
+    condition: '.tag == "backend" || .tag == "crawler"'
+  normalize:
+    type: remap
+    inputs: [allowed_applications]
+    source: |
+      service = to_string(.tag) ?? "unknown"
+      timestamp = .timestamp
+      message = to_string(.log) ?? to_string(.message) ?? ""
+      parsed, err = parse_json(message)
+      . = {"service": service, "timestamp": timestamp, "message": message, "level": "unknown", "event": "application_log"}
+      if err == null && is_object(parsed) {
+        data = object!(parsed)
+        .level = to_string(data.level) ?? "unknown"
+        .event = to_string(data.event) ?? "application_log"
+        .message = to_string(data.message) ?? .event
+        .status = data.status
+        .duration_ms = data.duration_ms
+        .stage = data.stage
+        .observations = data.observations
+        .acknowledged = data.acknowledged
+        .dropped = data.dropped
+        .metadata_failures = data.metadata_failures
+        .count = data.count
+      }
+sinks:
+  victoria_logs:
+    type: http
+    inputs: [normalize]
+    uri: "http://victorialogs:9428/insert/jsonline?_stream_fields=service&_msg_field=message&_time_field=timestamp"
+    compression: gzip
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    healthcheck:
+      enabled: false
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block
+    batch:
+      max_bytes: 1048576
+      timeout_secs: 2
+  prometheus:
+    type: prometheus_exporter
+    inputs: [internal_metrics]
+    address: "0.0.0.0:9598"
