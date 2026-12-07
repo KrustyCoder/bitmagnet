@@ -20,6 +20,52 @@ TOKEN = 'local-test-token-' + 'x'*32
 METRICS_TOKEN = 'local-metrics-token-' + 'y'*32
 ACCESS, SECRET = 'local-access', 'local-secret'
 objects, rows, calls = {}, {}, []
+DICTIONARY = ["Movie","movie","MOVIE","Movies","movies","Season","season","Episode","episode","Subtitles","subtitles","Subs","subs","Sample","sample","English","Dutch","German","French","Spanish","1080p","720p","2160p","480p","BluRay","BLURAY","bluray","WEB","WEBRip","WEB-DL","HDR","HDR10","DV","HEVC","AVC","x264","x265","H264","H265","AAC","AC3","DTS","FLAC","Atmos","REMUX","Remux","REPACK","PROPER","MULTI","Dual","Audio","audio","Video","video","Complete","complete","Collection","collection","Disc","disc","Bonus","Extras","extras","mkv","mp4","avi","srt","ass","nfo","txt","jpg","png","zip","rar","pdf","mp3","flac","iso","epub","README","readme",".","_","-"," ","(",")","[","]","/"]
+
+def decode_rowbinary(body):
+    pos = 0
+    def take(n):
+        nonlocal pos
+        value = body[pos:pos+n]
+        assert len(value) == n
+        pos += n
+        return value
+    def integer(n):
+        return int.from_bytes(take(n), 'little')
+    def length():
+        value = shift = 0
+        while True:
+            byte = integer(1)
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+            shift += 7
+    def array(read):
+        return [read() for _ in range(length())]
+    def string():
+        return take(length())
+    def decode(ids, literals):
+        values = iter(literals)
+        result = b''.join(DICTIONARY[x-1].encode() if x else next(values) for x in ids)
+        assert next(values, None) is None
+        return result
+    while pos < len(body):
+        key, digest = take(20).hex(), take(32).hex()
+        size, raw_size, version = integer(8), integer(4), integer(1)
+        assert version == 1
+        name = decode(array(lambda: integer(1)), array(string)).decode()
+        parents = array(lambda: integer(4))
+        ids = array(lambda: array(lambda: integer(1)))
+        literals = array(lambda: array(string))
+        files, sizes = array(lambda: integer(4)), array(lambda: integer(8))
+        assert len(parents) == len(ids) == len(literals)
+        assert len(files) == len(sizes)
+        assert all(parent < idx for idx, parent in enumerate(parents, 1))
+        assert all(0 < idx <= len(parents) for idx in files)
+        yield dict(infohash=key, raw_sha256=digest, name=name, size_bytes=size,
+                   path_components=[decode(i, l).hex() for i, l in zip(ids, literals)],
+                   path_parents=parents, file_nodes=files, file_sizes=sizes)
+
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -77,15 +123,17 @@ class Mock(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         assert p['database'] == ['bitmagnet_rewrite']
         sql = p['query'][0]
+        if sql.startswith('SELECT count() FROM (SELECT 1 FROM torrents LIMIT 1)'):
+            return self.reply(200, b'0\n')
         if sql.startswith('INSERT'):
             calls.append('insert')
-            for line in body.splitlines():
-                row = json.loads(line)
+            assert 'FORMAT RowBinary' in sql
+            for row in decode_rowbinary(body):
                 rows[row['infohash']] = row
             return self.reply(200)
         if sql.startswith('SELECT 1'):
             return self.reply(200)
-        if 'WHERE infohash IN' in sql:
+        if 'WHERE t.infohash IN' in sql:
             result = [dict(infohash=k, raw_sha256=rows[k]['raw_sha256']) for k in re.findall(r"'([0-9a-f]{40})'", sql) if k in rows]
         elif 'positionCaseInsensitiveUTF8' in sql:
             result = [r for k, r in sorted(rows.items()) if k > p['param_after'][0] and p['param_q'][0].lower() in r['name'].lower()][:int(p['param_limit'][0])]
@@ -104,7 +152,7 @@ def main():
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     endpoint = '127.0.0.1:' + str(mock.server_port)
-    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN,
+    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2',
                CLICKHOUSE_URL='http://'+endpoint, CLICKHOUSE_USER='user',
                CLICKHOUSE_PASSWORD='password', S3_ENDPOINT=endpoint, S3_TLS='false',
                S3_ACCESS_KEY=ACCESS, S3_SECRET_KEY=SECRET, S3_BUCKET='bucket', S3_REGION='us-east-1')
@@ -129,7 +177,7 @@ def main():
             time.sleep(.1)
         else:
             raise RuntimeError('backend did not become ready')
-        raw = b'd4:name7:fixturee'
+        raw = b'd6:lengthi1e4:name7:fixturee'
         infohash = hashlib.sha1(raw).hexdigest()
         rec = dict(infohash=infohash, raw_hex=raw.hex(), name_hex=b'fixture'.hex(), size_bytes=1)
         data = json.dumps(dict(version=1, records=[rec, rec])).encode()
@@ -151,6 +199,8 @@ def main():
         assert b'bitmagnet_rewrite_raw_bytes_inserted_total '+str(len(raw)).encode() in metrics
         assert b'bitmagnet_rewrite_http_duration_seconds_bucket{route="ingest",le="+Inf"} 3' in metrics
         assert len(objects) == len(rows) == 1
+        assert rows[infohash]['path_components'] == [b'fixture'.hex()]
+        assert rows[infohash]['file_sizes'] == [1]
         print('HTTP adapter test passed: signed S3, Zstd frame, ClickHouse insert, replay, query, health, metrics')
     finally:
         proc.terminate()

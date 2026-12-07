@@ -23,13 +23,17 @@ No torrent payload downloads are requested; libtorrent upload_mode prevents piec
 
 VictoriaMetrics stores time-series data and VictoriaLogs stores application events. See [observability/README.md](observability/README.md). Set a separate random alphanumeric METRICS_TOKEN of at least 32 characters before starting Compose. The backend's metrics endpoint accepts this token instead of the ingestion token when configured. The crawler exposes its own metrics on port 9101 without publishing that port to the host. A Vector log shipper uses Docker's Fluentd forward driver, disk buffering and VictoriaLogs JSON lines ingestion; no Docker socket mount is needed.
 
+## Tokenized metadata index
+
+Fresh deployments default to INDEX_SCHEMA=v2: lossless versioned word IDs and literal fallback for titles and file paths, shared directory prefixes per torrent, binary hashes and column Zstd. The original info bytes remain unmodified in S3. See [metadata encoding and migration](metadata/README.md). Existing nonempty v1 indexes refuse v2 startup rather than silently hide their records; retain INDEX_SCHEMA=v1 until an explicit, verified migration. No automatic migration or deletion is performed.
+
 ## Contract and durability
 
 POST /v1/metadata/batch requires Authorization: Bearer token and JSON:
 
     {"version":1,"records":[{"infohash":"40 lowercase hex digits","raw_hex":"hex of original bencoded info dictionary","name_hex":"hex UTF-8 bytes from parser","size_bytes":123}]}
 
-Max 128 records and 16 MiB request, max 2 MiB raw per record. The current backend verifies hash, encoding, bounds and top-level dictionary framing; complete bencode validation is delegated to the authenticated libtorrent producer, so never expose ingestion to untrusted clients. Name/size are parsed producer attributes, not independently re-derived by the backend. The API does not expose raw objects or accept arbitrary URLs.
+Max 128 records and 16 MiB request, max 2 MiB raw per record. The backend verifies hash, encoding, bounds and parses bounded bencode dictionaries and v1 file layouts. Complete BitTorrent semantic validation (including pieces) is still delegated to the authenticated libtorrent producer, so never expose ingestion to untrusted clients. Name/size are parsed producer attributes, not independently re-derived by the backend. The API does not expose raw objects or accept arbitrary URLs.
 
 The exact bytes are hashed with SHA-256 and written under metadata/raw-v1/XX/YY/HASH.bencode.zst. This raw digest is NOT a classification-equivalence metadata_hash. Identical replay within one batch collapses; replay against the index skips object and row writes; conflicting raw digest for the same SHA-1 fails with 409. This assumes one backend writer, immutable records and no direct database writes. HTTP 200 occurs only after successful object and index operations. Failed index writes can leave orphan objects; retries reuse verified object checksum metadata, and a future reconciler must audit actual compressed bytes and collect only unreferenced objects after a retention window. Object-first then index is not a distributed transaction. ClickHouse FINAL provides logical replacement during background merges; physical write reduction is unmeasured. There is no permanent uniqueness constraint.
 

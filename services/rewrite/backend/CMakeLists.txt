@@ -17,3 +17,8 @@ add_test(NAME backend-self-test COMMAND backend --self-test)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME backend-http-adapters COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_http.py $<TARGET_FILE:backend>)
 set_tests_properties(backend-http-adapters PROPERTIES TIMEOUT 30)
+
+add_executable(metadata-test metadata_test.cpp)
+target_link_libraries(metadata-test PRIVATE PkgConfig::ZSTD)
+target_compile_options(metadata-test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME metadata-codec COMMAND metadata-test)

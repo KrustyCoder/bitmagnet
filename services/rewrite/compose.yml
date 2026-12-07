@@ -19,6 +19,7 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./clickhouse/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./clickhouse/002-tokenized-schema.sql:/docker-entrypoint-initdb.d/002-tokenized-schema.sql:ro
       - ./observability/clickhouse-metrics.xml:/etc/clickhouse-server/config.d/metrics.xml:ro
     networks: [storage]
     restart: unless-stopped
@@ -54,6 +55,7 @@ services:
         tag: backend
     environment:
       CLICKHOUSE_URL: http://clickhouse:8123
+      INDEX_SCHEMA: ${INDEX_SCHEMA:-v2}
       CLICKHOUSE_USER: rewrite
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set a unique password}
       S3_ENDPOINT: minio:9000
