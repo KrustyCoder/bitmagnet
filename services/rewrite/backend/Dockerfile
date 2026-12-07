@@ -4,7 +4,7 @@ ARG ALPINE_IMAGE=alpine:3.24
 FROM ${ALPINE_IMAGE} AS build
 RUN apk add --no-cache build-base cmake pkgconf boost-dev curl-dev openssl-dev zstd-dev python3
 WORKDIR /src
-COPY CMakeLists.txt main.cpp test_http.py metadata.hpp metadata_test.cpp webui.hpp webui_extra.hpp webui_test.cpp ./
+COPY CMakeLists.txt main.cpp test_http.py metadata.hpp metadata_test.cpp webui.hpp webui_extra.hpp webui_test.cpp adaptive_dictionary.hpp crossfiles.hpp adaptive_test.cpp ./
 RUN cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release \
  && cmake --build /build --parallel 2 \
  && ctest --test-dir /build --output-on-failure \

@@ -33,13 +33,20 @@ inline std::string detail(const Detail& d,const Media* media,bool posters,uint64
  if(!d.layout_available)body+="<p>File layouts are unavailable in the legacy index.</p>";
  else{
   body+="<p>"+std::to_string(d.total)+" files · showing "+std::to_string(d.files.size())+"</p><ul>";
-  for(const auto& f:d.files){body+="<li><span>";bool first=true;for(const auto& c:f.components){if(!first)body+=" / ";first=false;body+=escape(c);}body+="</span><small>"+size_label(f.size)+"</small></li>";}
+  uint64_t file_index=offset;for(const auto& f:d.files){body+="<li><span>";bool first=true;for(const auto& c:f.components){if(!first)body+=" / ";first=false;body+=escape(c);}body+="<br><a href=\"/ui/matches?hash="+d.row.hash+"&amp;file="+std::to_string(file_index++)+"\">Find other torrents with this file</a></span><small>"+size_label(f.size)+"</small></li>";}
   body+="</ul><nav aria-label=\"File pages\">";
   if(offset)body+="<a href=\"/ui/detail?hash="+d.row.hash+"&amp;offset="+std::to_string(offset>=50?offset-50:0)+"\">Previous files</a>";
   if(offset+d.files.size()<d.total)body+="<a href=\"/ui/detail?hash="+d.row.hash+"&amp;offset="+std::to_string(offset+d.files.size())+"\">Next files</a>";
   body+="</nav>";
  }
  body+="</section>";return page(d.row.name,body);
+}
+struct MatchRow{std::string hash;uint64_t ordinal,size;bool strong;};
+inline std::string matches(const std::string& hash,uint64_t ordinal,const std::vector<MatchRow>& rows){
+ std::string body="<section><p>Source <code>"+escape(hash)+"</code>, file "+std::to_string(ordinal+1)+".</p><p>Matching isolated v1 piece hashes are strong evidence; name and size alone are only a candidate. Always force a local torrent-client recheck. Do not mark files complete or start seeding unverified data. Files spanning shared pieces may need neighboring bytes.</p><p><a href=\"/ui/detail?hash="+hash+"&amp;offset="+std::to_string(ordinal/50*50)+"\">Back to source files</a></p></section><section><h2>Other indexed torrents</h2>";
+ if(rows.empty())body+="<p>No indexed candidates found. Older metadata may need replay/backfill; absence is not proof of no match.</p>";
+ else{body+="<ul>";for(const auto& r:rows){if(!hash_valid(r.hash))continue;body+="<li><span><a href=\"/ui/detail?hash="+r.hash+"&amp;offset="+std::to_string(r.ordinal/50*50)+"\"><code>"+r.hash+"</code></a><br>File "+std::to_string(r.ordinal+1)+" · "+(r.strong?"Matching isolated v1 piece hashes":"Name and size candidate")+"</span><small>"+size_label(r.size)+"</small></li>";}body+="</ul><p>Up to 200 candidate file entries. Multiple files can belong to the same torrent.</p>";}
+ body+="</section>";return page("Cross-torrent file matches",body);
 }
 inline std::string dashboard(const std::vector<std::pair<std::string,std::string>>& values,bool can_link,std::string_view csrf,std::string_view notice={}){
  std::string body;if(!notice.empty())body+="<aside role=\"status\">"+escape(notice)+"</aside>";

@@ -21,6 +21,7 @@ services:
       - ./clickhouse/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
       - ./clickhouse/002-tokenized-schema.sql:/docker-entrypoint-initdb.d/002-tokenized-schema.sql:ro
       - ./clickhouse/003-media-links.sql:/docker-entrypoint-initdb.d/003-media-links.sql:ro
+      - ./clickhouse/004-adaptive-crossfiles.sql:/docker-entrypoint-initdb.d/004-adaptive-crossfiles.sql:ro
       - ./observability/clickhouse-metrics.xml:/etc/clickhouse-server/config.d/metrics.xml:ro
     networks: [storage]
     restart: unless-stopped
@@ -57,6 +58,7 @@ services:
     environment:
       CLICKHOUSE_URL: http://clickhouse:8123
       INDEX_SCHEMA: ${INDEX_SCHEMA:-v2}
+      FILE_MATCH_INDEX: ${FILE_MATCH_INDEX:-true}
       UI_PASSWORD: ${UI_PASSWORD:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       TMDB_READ_TOKEN: ${TMDB_READ_TOKEN:-}

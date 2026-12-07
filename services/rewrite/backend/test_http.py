@@ -125,6 +125,8 @@ class Mock(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         assert p['database'] == ['bitmagnet_rewrite']
         sql = p['query'][0]
+        if sql in ('EXISTS TABLE torrents', 'EXISTS TABLE torrents_v3'):
+            return self.reply(200, b'1\n' if sql.endswith('torrents') else b'0\n')
         if sql.startswith('SELECT count() FROM (SELECT 1 FROM torrents LIMIT 1)'):
             return self.reply(200, b'0\n')
         if sql.startswith('INSERT'):
@@ -169,7 +171,7 @@ def main():
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     endpoint = '127.0.0.1:' + str(mock.server_port)
-    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2', UI_PASSWORD=UI_PASSWORD, ADMIN_PASSWORD=ADMIN_PASSWORD, TMDB_READ_TOKEN='', TMDB_POSTERS='false',
+    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2', FILE_MATCH_INDEX='false', UI_PASSWORD=UI_PASSWORD, ADMIN_PASSWORD=ADMIN_PASSWORD, TMDB_READ_TOKEN='', TMDB_POSTERS='false',
                CLICKHOUSE_URL='http://'+endpoint, CLICKHOUSE_USER='user',
                CLICKHOUSE_PASSWORD='password', S3_ENDPOINT=endpoint, S3_TLS='false',
                S3_ACCESS_KEY=ACCESS, S3_SECRET_KEY=SECRET, S3_BUCKET='bucket', S3_REGION='us-east-1')

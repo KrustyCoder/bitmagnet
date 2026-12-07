@@ -31,6 +31,10 @@ VictoriaMetrics stores time-series data and VictoriaLogs stores application even
 
 Fresh deployments default to INDEX_SCHEMA=v2: lossless versioned word IDs and literal fallback for titles and file paths, shared directory prefixes per torrent, binary hashes and column Zstd. The original info bytes remain unmodified in S3. See [metadata encoding and migration](metadata/README.md). Existing nonempty v1 indexes refuse v2 startup rather than silently hide their records; retain INDEX_SCHEMA=v1 until an explicit, verified migration. No automatic migration or deletion is performed.
 
+## Adaptive dictionary and cross-torrent files
+
+INDEX_SCHEMA=v3 enables automatically learned, versioned title and folder tokens on a fresh index. Existing v2 stays the default; nonempty schemas are protected from accidental switches. FILE_MATCH_INDEX=true enables per-file cross-torrent matching. Apply the additive 004 SQL on existing volumes, replay metadata to populate the auxiliary index, and use the file-detail links to find candidate matching files. See [adaptive compression and file matching](metadata/adaptive-crossfiles.md).
+
 ## Contract and durability
 
 POST /v1/metadata/batch requires Authorization: Bearer token and JSON:
