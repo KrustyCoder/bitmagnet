@@ -7,3 +7,4 @@
 !metadata_test.cpp
 !webui.hpp
 !webui_test.cpp
+!webui_extra.hpp

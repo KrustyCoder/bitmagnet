@@ -19,6 +19,7 @@ import urllib.request
 TOKEN = 'local-test-token-' + 'x'*32
 METRICS_TOKEN = 'local-metrics-token-' + 'y'*32
 UI_PASSWORD = 'local-ui-password-' + 'z'*32
+ADMIN_PASSWORD = 'local-admin-password-' + 'a'*32
 ACCESS, SECRET = 'local-access', 'local-secret'
 objects, rows, calls = {}, {}, []
 DICTIONARY = ["Movie","movie","MOVIE","Movies","movies","Season","season","Episode","episode","Subtitles","subtitles","Subs","subs","Sample","sample","English","Dutch","German","French","Spanish","1080p","720p","2160p","480p","BluRay","BLURAY","bluray","WEB","WEBRip","WEB-DL","HDR","HDR10","DV","HEVC","AVC","x264","x265","H264","H265","AAC","AC3","DTS","FLAC","Atmos","REMUX","Remux","REPACK","PROPER","MULTI","Dual","Audio","audio","Video","video","Complete","complete","Collection","collection","Disc","disc","Bonus","Extras","extras","mkv","mp4","avi","srt","ass","nfo","txt","jpg","png","zip","rar","pdf","mp3","flac","iso","epub","README","readme",".","_","-"," ","(",")","[","]","/"]
@@ -132,12 +133,27 @@ class Mock(http.server.BaseHTTPRequestHandler):
             for row in decode_rowbinary(body):
                 rows[row['infohash']] = row
             return self.reply(200)
+        if sql == 'EXISTS TABLE media_links':
+            return self.reply(200, b'1\n')
+        if 'FROM media_links FINAL' in sql:
+            return self.reply(200)
+        if 'FROM system.parts' in sql:
+            return self.reply(200, b'{"table":"torrents_v2","physical_rows":1,"disk_bytes":128}\n')
+        if 'AS parents' in sql:
+            row = rows.get(p['param_hash'][0])
+            if not row:
+                return self.reply(200)
+            result = dict(infohash=row['infohash'], name=row['name'], size_bytes=row['size_bytes'], total=len(row['file_nodes']), parents=row['path_parents'], components=row['path_components'], nodes=row['file_nodes'], sizes=row['file_sizes'])
+            return self.reply(200, (json.dumps(result)+'\n').encode())
         if sql.startswith('SELECT 1'):
             return self.reply(200)
         if 'WHERE t.infohash IN' in sql:
             result = [dict(infohash=k, raw_sha256=rows[k]['raw_sha256']) for k in re.findall(r"'([0-9a-f]{40})'", sql) if k in rows]
         elif 'positionCaseInsensitiveUTF8' in sql:
-            result = [r for k, r in sorted(rows.items()) if k > p['param_after'][0] and p['param_q'][0].lower() in r['name'].lower()][:int(p['param_limit'][0])]
+            descending = 'ORDER BY t.infohash DESC' in sql
+            after = p['param_after'][0]
+            lo, hi = int(p.get('param_min', ['0'])[0]), int(p.get('param_max', [str(2**64-1)])[0])
+            result = [r for k, r in sorted(rows.items(), reverse=descending) if (not after or (k < after if descending else k > after)) and lo <= r['size_bytes'] <= hi and p['param_q'][0].lower() in r['name'].lower() and ('length(t.file_node) > 1' not in sql or len(r['file_nodes']) > 1) and ('length(t.file_node) = 1' not in sql or len(r['file_nodes']) == 1)][:int(p['param_limit'][0])]
         else:
             return self.reply(500)
         return self.reply(200, ''.join(json.dumps(r)+'\n' for r in result).encode())
@@ -153,7 +169,7 @@ def main():
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     endpoint = '127.0.0.1:' + str(mock.server_port)
-    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2', UI_PASSWORD=UI_PASSWORD,
+    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2', UI_PASSWORD=UI_PASSWORD, ADMIN_PASSWORD=ADMIN_PASSWORD, TMDB_READ_TOKEN='', TMDB_POSTERS='false',
                CLICKHOUSE_URL='http://'+endpoint, CLICKHOUSE_USER='user',
                CLICKHOUSE_PASSWORD='password', S3_ENDPOINT=endpoint, S3_TLS='false',
                S3_ACCESS_KEY=ACCESS, S3_SECRET_KEY=SECRET, S3_BUCKET='bucket', S3_REGION='us-east-1')
@@ -221,6 +237,20 @@ def main():
         assert ui_request('/v1/metadata/batch', method='POST')[0] == 401
         status, html, _ = ui_request('/ui?q=%3Cscript%3E')
         assert status == 200 and b'&lt;script&gt;' in html and b'<script>' not in html
+        assert ui_request('/ui?min_mib=1')[0] == 200 and b'No matching records' in ui_request('/ui?min_mib=1')[1]
+        assert ui_request('/ui?files=single&order=desc')[0] == 200
+        assert ui_request('/ui?min_mib=2&max_mib=1')[0] == 400
+        status, detail, _ = ui_request('/ui/detail?hash='+infohash)
+        assert status == 200 and b'Files and directories' in detail and b'fixture' in detail
+        assert ui_request('/ui/detail?hash='+'0'*40)[0] == 404
+        assert ui_request('/ui/detail?hash='+infohash+'&offset=1')[0] == 400
+        admin = 'Basic ' + base64.b64encode(('admin:'+ADMIN_PASSWORD).encode()).decode()
+        assert ui_request('/admin')[0] == 401
+        code, dashboard, headers = ui_request('/admin', admin)
+        assert code == 200 and b'ClickHouse' in dashboard and b'torrents_v2' in dashboard
+        assert ADMIN_PASSWORD.encode() not in dashboard
+        assert ui_request('/admin/tmdb', admin, 'POST')[0] == 400
+        assert ui_request('/v1/torrents', admin)[0] == 401
         assert len(objects) == len(rows) == 1
         assert rows[infohash]['path_components'] == [b'fixture'.hex()]
         assert rows[infohash]['file_sizes'] == [1]

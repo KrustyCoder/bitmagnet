@@ -6,6 +6,7 @@
 
 namespace webui {
 struct Row{std::string hash,name;uint64_t size;};
+struct Filters{std::string min_mib,max_mib,files;bool descending=false;};
 inline std::string escape(std::string_view input){
  std::string out;out.reserve(input.size());
  for(char c:input){switch(c){case '&':out+="&amp;";break;case '<':out+="&lt;";break;case '>':out+="&gt;";break;case '"':out+="&quot;";break;case '\'':out+="&#39;";break;default:if(static_cast<unsigned char>(c)<32&&c!='\n'&&c!='\t')out+="&#xfffd;";else out+=c;}}
@@ -24,7 +25,7 @@ inline std::string size_label(uint64_t n){
  if(!unit)return std::to_string(n)+" B";
  return std::to_string(n/scale)+"."+std::to_string((n%scale)/(scale/10))+" "+units[unit];
 }
-inline std::string render(std::string_view query,unsigned limit,const std::vector<Row>& rows,bool more,bool later,std::string_view error={}){
+inline std::string render(std::string_view query,unsigned limit,const std::vector<Row>& rows,bool more,bool later,std::string_view error={},const Filters& filters={}){
  std::string out=R"HTML(<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Bitmagnet | Search</title><style>
 :root{color-scheme:light dark;--bg:#f4f6f9;--panel:#fff;--ink:#17243a;--sub:#54657b;--line:#dce4ed;--accent:#245bd1;--on:#fff}
@@ -40,10 +41,12 @@ a{color:var(--accent)}a:focus-visible,button:focus-visible,input:focus-visible,s
 .row:last-child{border:0}.row strong{overflow-wrap:anywhere;display:block}.row code{overflow-wrap:anywhere;color:var(--sub);font-size:.78rem}.size{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 nav{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}.notice{padding:16px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}footer{color:var(--sub);font-size:.8rem;border-top:1px solid var(--line)}
 @media(max-width:500px){.wrap{padding:14px}.row{grid-template-columns:1fr;gap:4px}.size{text-align:left}}
-</style></head><body><header><div class="wrap"><h1>Bitmagnet</h1><span>Native search</span></div></header><main class="wrap"><h2>Search torrent metadata</h2><form action="/ui" method="get" role="search"><label class="query">Search title<input name="q" type="search" maxlength="256" placeholder="Search indexed titles" value=")HTML";
+</style></head><body><header><div class="wrap"><h1>Bitmagnet</h1><span><a href="/admin">Administration</a></span></div></header><main class="wrap"><h2>Search torrent metadata</h2><form action="/ui" method="get" role="search"><label class="query">Search title<input name="q" type="search" maxlength="256" placeholder="Search indexed titles" value=")HTML";
  out+=escape(query);out+=R"HTML("></label><label>Results per page<select name="limit">)HTML";
  for(unsigned n:{25u,50u,100u})out+="<option value=\""+std::to_string(n)+"\""+(n==limit?" selected":"")+">"+std::to_string(n)+"</option>";
- out+=R"HTML(</select></label><button type="submit">Search</button></form>)HTML";
+ out+=R"HTML(</select></label><label>Minimum MiB<input name="min_mib" type="number" min="0" max="17592186044415" value=")HTML"+escape(filters.min_mib)+R"HTML("></label><label>Maximum MiB<input name="max_mib" type="number" min="0" max="17592186044415" value=")HTML"+escape(filters.max_mib)+R"HTML("></label><label>Files<select name="files">)HTML";
+ for(const auto& item:std::vector<std::pair<std::string,std::string>>{{"","Any"},{"single","Single file"},{"multi","Multiple files"}})out+="<option value=\""+item.first+"\""+(item.first==filters.files?" selected":"")+">"+item.second+"</option>";
+ out+=R"HTML(</select></label><label>Hash order<select name="order"><option value="asc")HTML"+std::string(filters.descending?"":" selected")+R"HTML(>Ascending</option><option value="desc")HTML"+std::string(filters.descending?" selected":"")+R"HTML(>Descending</option></select></label><button type="submit">Search</button></form>)HTML";
  if(!error.empty())out+="<p class=\"notice\" role=\"alert\">"+escape(error)+"</p>";
  else{
   out+="<p class=\"small\" aria-live=\"polite\">"+std::to_string(rows.size())+" results on this page"+(more?" · more available":"")+". Ordered by infohash.</p>";
@@ -52,13 +55,13 @@ nav{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}.notice{padding:16px;bord
    out+="<section class=\"results\" aria-label=\"Search results\">";
    for(const auto& row:rows){
     if(!hash_valid(row.hash))continue;
-    out+="<article class=\"row\"><div><strong>"+escape(row.name)+"</strong><code>"+escape(row.hash)+"</code></div><div class=\"size\">"+size_label(row.size)+"</div></article>";
+    out+="<article class=\"row\"><div><strong><a href=\"/ui/detail?hash="+row.hash+"\">"+escape(row.name)+"</a></strong><code>"+escape(row.hash)+"</code></div><div class=\"size\">"+size_label(row.size)+"</div></article>";
    }
    out+="</section>";
   }
  }
  if(later||more){
-  auto first="/ui?q="+url_encode(query)+"&amp;limit="+std::to_string(limit);
+  auto first="/ui?q="+url_encode(query)+"&amp;limit="+std::to_string(limit)+"&amp;min_mib="+url_encode(filters.min_mib)+"&amp;max_mib="+url_encode(filters.max_mib)+"&amp;files="+url_encode(filters.files)+"&amp;order="+(filters.descending?"desc":"asc");
   out+="<nav aria-label=\"Pagination\">";
   if(later)out+="<a class=\"button\" href=\""+first+"\">First page</a>";
   if(more&&!rows.empty()&&hash_valid(rows.back().hash))out+="<a class=\"button\" rel=\"next\" href=\""+first+"&amp;after="+rows.back().hash+"\">Next page</a>";

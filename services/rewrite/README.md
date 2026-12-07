@@ -21,7 +21,7 @@ No torrent payload downloads are requested; libtorrent upload_mode prevents piec
 
 ## Native WebUI
 
-The new rewrite serves its search interface as C++-rendered HTML and CSS, without Angular, TypeScript, JavaScript, Node.js or an additional frontend container. Set UI_PASSWORD to an independent random URL-safe password (32–128 characters, e.g. openssl rand -hex 32); open http://127.0.0.1:38080/ui and log in as bitmagnet. Without the password, the interface is disabled. Read-only search, result sizes, infohash and cursor pagination are supported. See [native UI scope and benchmark protocol](webui/README.md). Legacy Angular files remain for rollback; this is not full feature parity.
+The new rewrite serves its search interface as C++-rendered HTML and CSS, without Angular, TypeScript, JavaScript, Node.js or an additional frontend container. Set UI_PASSWORD to an independent random URL-safe password (32–128 characters, e.g. openssl rand -hex 32); open http://127.0.0.1:38080/ui and log in as bitmagnet. Without the password, the interface is disabled. Search, size/file-count filters, hash order, cursor pagination, file details, optional TMDB media details/posters and a separately authenticated administration dashboard are supported. Set ADMIN_PASSWORD for admin access; TMDB_READ_TOKEN and TMDB_POSTERS are optional. Manual TMDB linking is the only new admin write. See [native UI scope and benchmark protocol](webui/README.md). Legacy Angular files remain for rollback; this is not full feature parity.
 
 ## Observability
 

@@ -1,4 +1,5 @@
 #include "webui.hpp"
+#include "webui_extra.hpp"
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -18,6 +19,17 @@ int main(){
  require(render("",25,{},false,false).find("No matching records")!=std::string::npos,"empty");
  require(render("",25,{},false,false,"unavailable").find("role=\"alert\"")!=std::string::npos,"error");
  require(render("",25,{{"bad\"","not shown",1}},true,false).find("not shown")==std::string::npos,"unsafe hash");
+ require(poster_valid("/aBc123.jpg")&&!poster_valid("/../a.jpg")&&!poster_valid("https://evil.example/a.jpg"),"poster validation");
+ Filters f;f.min_mib="10";f.files="multi";f.descending=true;
+ auto filtered=render("Movie",25,{{hash,"Test",10}},true,false,"",f);
+ require(filtered.find("min_mib=10")!=std::string::npos&&filtered.find("files=multi")!=std::string::npos&&filtered.find("order=desc")!=std::string::npos,"filter cursor");
+ Detail d;d.row={hash,"<Title>",1024};d.total=51;d.layout_available=true;d.files.push_back({{"Folder","<file>"},10});
+ Media media{"movie","<Movie>","2025","<overview>","/abc.jpg",1};
+ auto page=detail(d,&media,true,0);
+ require(page.find("&lt;file&gt;")!=std::string::npos&&page.find("offset=1")!=std::string::npos,"file display");
+ require(page.find("https://image.tmdb.org/t/p/w342/abc.jpg")!=std::string::npos&&page.find("&lt;Movie&gt;")!=std::string::npos,"media display");
+ require(detail(d,&media,false,0).find("<img")==std::string::npos,"poster disabled");
+ require(dashboard({{"test","<unsafe>"}},true,"nonce").find("&lt;unsafe&gt;")!=std::string::npos,"admin escaping");
  std::vector<Row> rows;for(unsigned i=0;i<25;++i)rows.push_back({hash,"Synthetic Movie.2025.1080p.BluRay.x265."+std::to_string(i),123456789});
  auto start=std::chrono::steady_clock::now();size_t bytes=0;
  for(unsigned i=0;i<1000;++i)bytes+=render("Movie",25,rows,false,false).size();
