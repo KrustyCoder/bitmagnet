@@ -1,4 +1,5 @@
 #include <libtorrent/session.hpp>
+#include <libtorrent/version.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/add_torrent_params.hpp>
@@ -74,7 +75,11 @@ struct Sender {
  }
 };
 struct Active {lt::torrent_handle handle;Clock::time_point deadline;};
-int main(){
+int main(int argc,char** argv){
+ if(argc==2&&std::string(argv[1])=="--version"){
+  std::cout<<"bitmagnet rewrite crawler (libtorrent "<<LIBTORRENT_VERSION<<")\n";
+  return 0;
+ }
  try{
   std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
   if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::runtime_error("curl global init failed");

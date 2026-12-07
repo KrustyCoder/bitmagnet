@@ -10,7 +10,7 @@ x-app-logging: &app-logging
     max-buffer-size: "4m"
 services:
   clickhouse:
-    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.8}
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.8-alpine}
     environment:
       CLICKHOUSE_DB: bitmagnet_rewrite
       CLICKHOUSE_USER: rewrite
@@ -42,7 +42,11 @@ services:
     networks: [storage]
     restart: unless-stopped
   backend:
-    build: ./backend
+    image: ${BACKEND_IMAGE:-bitmagnet-rewrite-backend:alpine}
+    build:
+      context: ./backend
+      args:
+        ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.24}
     logging:
       <<: *app-logging
       options:
@@ -72,7 +76,11 @@ services:
     restart: unless-stopped
   crawler:
     profiles: [crawler]
-    build: ./crawler
+    image: ${CRAWLER_IMAGE:-bitmagnet-rewrite-crawler:alpine}
+    build:
+      context: ./crawler
+      args:
+        ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.24}
     logging:
       <<: *app-logging
       options:
@@ -113,7 +121,7 @@ services:
     networks: [observability]
     restart: unless-stopped
   vector:
-    image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-debian}
+    image: ${VECTOR_IMAGE:-timberio/vector:0.63.0-alpine}
     command: ["--config", "/etc/vector/vector.yaml"]
     volumes:
       - ./observability/vector.yaml:/etc/vector/vector.yaml:ro
