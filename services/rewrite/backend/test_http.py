@@ -18,6 +18,7 @@ import urllib.request
 
 TOKEN = 'local-test-token-' + 'x'*32
 METRICS_TOKEN = 'local-metrics-token-' + 'y'*32
+UI_PASSWORD = 'local-ui-password-' + 'z'*32
 ACCESS, SECRET = 'local-access', 'local-secret'
 objects, rows, calls = {}, {}, []
 DICTIONARY = ["Movie","movie","MOVIE","Movies","movies","Season","season","Episode","episode","Subtitles","subtitles","Subs","subs","Sample","sample","English","Dutch","German","French","Spanish","1080p","720p","2160p","480p","BluRay","BLURAY","bluray","WEB","WEBRip","WEB-DL","HDR","HDR10","DV","HEVC","AVC","x264","x265","H264","H265","AAC","AC3","DTS","FLAC","Atmos","REMUX","Remux","REPACK","PROPER","MULTI","Dual","Audio","audio","Video","video","Complete","complete","Collection","collection","Disc","disc","Bonus","Extras","extras","mkv","mp4","avi","srt","ass","nfo","txt","jpg","png","zip","rar","pdf","mp3","flac","iso","epub","README","readme",".","_","-"," ","(",")","[","]","/"]
@@ -152,7 +153,7 @@ def main():
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     endpoint = '127.0.0.1:' + str(mock.server_port)
-    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2',
+    env = dict(os.environ, BACKEND_PORT=str(port), INGEST_TOKEN=TOKEN, METRICS_TOKEN=METRICS_TOKEN, INDEX_SCHEMA='v2', UI_PASSWORD=UI_PASSWORD,
                CLICKHOUSE_URL='http://'+endpoint, CLICKHOUSE_USER='user',
                CLICKHOUSE_PASSWORD='password', S3_ENDPOINT=endpoint, S3_TLS='false',
                S3_ACCESS_KEY=ACCESS, S3_SECRET_KEY=SECRET, S3_BUCKET='bucket', S3_REGION='us-east-1')
@@ -198,6 +199,28 @@ def main():
         assert b'bitmagnet_rewrite_http_requests_total{route="ingest"} 3' in metrics
         assert b'bitmagnet_rewrite_raw_bytes_inserted_total '+str(len(raw)).encode() in metrics
         assert b'bitmagnet_rewrite_http_duration_seconds_bucket{route="ingest",le="+Inf"} 3' in metrics
+        # Native UI uses an independent read-only Basic credential.
+        basic = 'Basic ' + base64.b64encode(('bitmagnet:'+UI_PASSWORD).encode()).decode()
+        def ui_request(path, auth=basic, method='GET'):
+            req = urllib.request.Request(url+path, headers={'Authorization': auth}, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as res:
+                    return res.status, res.read(), res.headers
+            except urllib.error.HTTPError as err:
+                return err.code, err.read(), err.headers
+        code, _, hdr = ui_request('/ui', 'Bearer '+TOKEN)
+        assert code == 401 and hdr['WWW-Authenticate'].startswith('Basic')
+        code, html, hdr = ui_request('/ui?q=fixture')
+        assert code == 200 and b'fixture' in html and infohash.encode() in html
+        assert b'<script' not in html and UI_PASSWORD.encode() not in html
+        assert hdr['Cache-Control'] == 'no-store' and 'default-src' in hdr['Content-Security-Policy']
+        assert ui_request('/ui?limit=999')[0] == 400
+        assert ui_request('/ui', method='POST')[0] == 405
+        assert ui_request('/v1/torrents')[0] == 401
+        assert ui_request('/metrics')[0] == 401
+        assert ui_request('/v1/metadata/batch', method='POST')[0] == 401
+        status, html, _ = ui_request('/ui?q=%3Cscript%3E')
+        assert status == 200 and b'&lt;script&gt;' in html and b'<script>' not in html
         assert len(objects) == len(rows) == 1
         assert rows[infohash]['path_components'] == [b'fixture'.hex()]
         assert rows[infohash]['file_sizes'] == [1]

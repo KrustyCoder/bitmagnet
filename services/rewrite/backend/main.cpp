@@ -24,6 +24,9 @@
 #include <sys/resource.h>
 #include <iomanip>
 #include "metadata.hpp"
+#include "webui.hpp"
+#include <openssl/evp.h>
+#include <charconv>
 
 namespace net=boost::asio;
 namespace beast=boost::beast;
@@ -125,6 +128,29 @@ struct ClickHouse:Index{
  std::string search(const std::string& q,const std::string& after,unsigned limit,Deadline d)override{return call(v2()?"SELECT lower(hex(t.infohash)) AS infohash, t.name AS name, t.size_bytes AS size_bytes, lower(hex(t.raw_sha256)) AS raw_sha256 FROM torrents_v2 AS t FINAL WHERE (empty({after:String}) OR t.infohash > unhex({after:String})) AND (empty({q:String}) OR positionCaseInsensitiveUTF8(t.name,{q:String}) > 0) ORDER BY t.infohash LIMIT {limit:UInt32} FORMAT JSONEachRow":"SELECT infohash, name, size_bytes, raw_sha256 FROM torrents FINAL WHERE infohash > {after:String} AND (empty({q:String}) OR positionCaseInsensitiveUTF8(name,{q:String}) > 0) ORDER BY infohash LIMIT {limit:UInt32} FORMAT JSONEachRow",{{"param_q",q},{"param_after",after},{"param_limit",std::to_string(limit)}},"",d);}
 };
 struct Result{unsigned status;std::string body,type="text/plain";};
+std::string ui_auth_header(const std::string& password){
+ if(password.empty())return "";
+ if(password.size()<32||password.size()>128||password.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")!=std::string::npos)throw std::runtime_error("invalid UI_PASSWORD");
+ auto credential="bitmagnet:"+password;
+ std::string encoded(4*((credential.size()+2)/3)+1,'\0');
+ auto count=EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()),reinterpret_cast<const unsigned char*>(credential.data()),static_cast<int>(credential.size()));
+ if(count<0)throw std::runtime_error("UI authentication encoding");
+ encoded.resize(static_cast<size_t>(count));return "Basic "+encoded;
+}
+uint64_t ui_size(const j::value& v){
+ if(!v.is_string())return number(v);
+ auto s=text(v);uint64_t n=0;auto result=std::from_chars(s.data(),s.data()+s.size(),n);
+ if(result.ec!=std::errc{}||result.ptr!=s.data()+s.size())throw std::runtime_error("invalid index size");return n;
+}
+std::vector<webui::Row> ui_rows(const std::string& data,unsigned max){
+ std::vector<webui::Row> rows;std::istringstream input(data);
+ for(std::string line;std::getline(input,line);){
+  if(trim(line).empty())continue;
+  auto o=j::parse(line).as_object();auto hash=text(o.at("infohash")),name=text(o.at("name"));
+  if(!webui::hash_valid(hash)||name.size()>16384||rows.size()>=max||(!rows.empty()&&rows.back().hash>=hash))throw std::runtime_error("invalid search response");
+  rows.push_back({std::move(hash),std::move(name),ui_size(o.at("size_bytes"))});
+ }return rows;
+}
 // Bounded-cardinality observability; never log metadata, credentials, query strings or URLs.
 std::mutex log_mutex;
 void event_log(const char* level,const char* event,unsigned status=0,uint64_t duration_ms=0,const char* stage=""){
@@ -157,10 +183,10 @@ struct RouteMetrics {
  }
 };
 struct Backend{
- Objects& objects;Index& index;std::string auth,metrics_auth;std::mutex writer;std::atomic<uint64_t> accepted{0},replayed{0},failed{0};
- RouteMetrics ingest_metrics,search_metrics;
+ Objects& objects;Index& index;std::string auth,metrics_auth,ui_auth;std::mutex writer;std::atomic<uint64_t> accepted{0},replayed{0},failed{0};
+ RouteMetrics ingest_metrics,search_metrics,ui_metrics;
  std::atomic<uint64_t> raw_bytes{0};
- Backend(Objects& o,Index& i,std::string token):objects(o),index(i),auth("Bearer "+token),metrics_auth("Bearer "+setting("METRICS_TOKEN",token.c_str())){}
+ Backend(Objects& o,Index& i,std::string token):objects(o),index(i),auth("Bearer "+token),metrics_auth("Bearer "+setting("METRICS_TOKEN",token.c_str())),ui_auth(ui_auth_header(setting("UI_PASSWORD",""))){auto password=setting("UI_PASSWORD","");if(!password.empty()&&(password==token||"Bearer "+password==metrics_auth))throw std::runtime_error("UI_PASSWORD must be independent of API credentials");}
  bool matches(const std::string& supplied,const std::string& expected)const{return supplied.size()==expected.size()&&CRYPTO_memcmp(supplied.data(),expected.data(),expected.size())==0;}
  Result route(const std::string& method,const std::string& target,const std::string& authorization,const std::string& body){
   auto path=target.substr(0,target.find('?'));
@@ -173,10 +199,34 @@ struct Backend{
    search_metrics.observe(result.status,us,0);
    if(result.status>=400)event_log(result.status>=500?"error":"warn","search_request",result.status,us/1000);
   }
+  if(method=="GET"&&(path=="/ui"||path=="/")){
+   ui_metrics.observe(result.status,us,0);
+   if(result.status>=400)event_log(result.status>=500?"error":"warn","webui_request",result.status,us/1000);
+  }
   return result;
+ }
+ Result browser(const std::string& method,const std::string& target,const std::string& authorization,Deadline d){
+  constexpr const char* html="text/html; charset=utf-8";
+  if(ui_auth.empty())return {404,"Web interface disabled; configure UI_PASSWORD.\n"};
+  if(method!="GET")return {405,"method not allowed\n"};
+  if(!matches(authorization,ui_auth))return {401,"authentication required\n"};
+  std::string q,after;unsigned limit=25;
+  try{
+   auto sep=target.find('?');auto params=query_params(sep==std::string::npos?"":target.substr(sep+1));
+   for(const auto& [key,value]:params){(void)value;if(key!="q"&&key!="after"&&key!="limit")throw Bad("unknown UI parameter");}
+   q=params["q"];after=params["after"];auto v=params["limit"];
+   if(!v.empty()){if(v=="25")limit=25;else if(v=="50")limit=50;else if(v=="100")limit=100;else throw Bad("invalid page size");}
+   if(q.size()>256||utf8(q)!=q||(!after.empty()&&!key_ok(after,20)))throw Bad("invalid search");
+  }catch(...){return {400,webui::render("",25,{},false,false,"Invalid search parameters. Please try again."),html};}
+  try{
+   auto rows=ui_rows(index.search(q,after,limit+1,d),limit+1);
+   bool more=rows.size()>limit;if(more)rows.resize(limit);
+   return {200,webui::render(q,limit,rows,more,!after.empty()),html};
+  }catch(...){return {503,webui::render(q,limit,{},false,!after.empty(),"Search temporarily unavailable. Please retry."),html};}
  }
  Result dispatch(const std::string& method,const std::string& target,const std::string& authorization,const std::string& body){
   auto sep=target.find('?');auto path=target.substr(0,sep);auto d=Clock::now()+90s;
+  if(path=="/"||path=="/ui")return browser(method,target,authorization,d);
   if(method=="GET"&&path=="/healthz"){try{index.ping(d);objects.ping(d);return {200,"ok\n"};}catch(...){return {503,"not ready\n"};}}
   if(!matches(authorization,method=="GET"&&path=="/metrics"?metrics_auth:auth))return {401,"unauthorized\n"};
   if(method=="POST"&&path=="/v1/metadata/batch"){
@@ -184,14 +234,14 @@ struct Backend{
    std::unique_lock<std::mutex> lock(writer,std::try_to_lock);if(!lock.owns_lock()){++failed;return {503,"writer busy; retry identical batch\n"};}
    const char* stage="index_lookup";try{auto known=index.existing(rs,d);for(const auto& r:rs){auto it=known.find(r.id);if(it!=known.end()&&it->second!=r.digest)throw Conflict("hash conflict");}std::vector<Record> fresh;for(auto& r:rs)if(!known.count(r.id)){stage="object_write";objects.put(r,d);fresh.push_back(std::move(r));}if(!fresh.empty()){stage="index_insert";index.insert(fresh,d);}for(const auto& r:fresh)raw_bytes+=r.raw.size();accepted+=fresh.size();replayed+=rs.size()-fresh.size();return {200,j::serialize(j::object{{"inserted",fresh.size()},{"already_present",rs.size()-fresh.size()}}),"application/json"};}catch(const Conflict&){++failed;return {409,"infohash collision or conflicting raw metadata\n"};}catch(...){++failed;event_log("error","ingest_dependency_failure",503,0,stage);return {503,"dependency failure; retry identical batch\n"};}
   }
-  if(method=="GET"&&path=="/metrics")return {200,"bitmagnet_rewrite_inserted_total "+std::to_string(accepted.load())+"\nbitmagnet_rewrite_replayed_total "+std::to_string(replayed.load())+"\nbitmagnet_rewrite_failed_batches_total "+std::to_string(failed.load())+"\nbitmagnet_rewrite_raw_bytes_inserted_total "+std::to_string(raw_bytes.load())+"\n# TYPE bitmagnet_rewrite_http_duration_seconds histogram\n"+ingest_metrics.render("ingest")+search_metrics.render("search")+process_metrics(),"text/plain; version=0.0.4"};
+  if(method=="GET"&&path=="/metrics")return {200,"bitmagnet_rewrite_inserted_total "+std::to_string(accepted.load())+"\nbitmagnet_rewrite_replayed_total "+std::to_string(replayed.load())+"\nbitmagnet_rewrite_failed_batches_total "+std::to_string(failed.load())+"\nbitmagnet_rewrite_raw_bytes_inserted_total "+std::to_string(raw_bytes.load())+"\n# TYPE bitmagnet_rewrite_http_duration_seconds histogram\n"+ingest_metrics.render("ingest")+search_metrics.render("search")+ui_metrics.render("webui")+process_metrics(),"text/plain; version=0.0.4"};
   if(method=="GET"&&path=="/v1/torrents"){
    std::string q,after;unsigned limit=100;try{auto p=query_params(sep==std::string::npos?"":target.substr(sep+1));q=p["q"];after=p["after"];auto v=p["limit"];if(!v.empty()){if(v.size()>3||v.find_first_not_of("0123456789")!=std::string::npos)throw Bad("invalid limit");limit=static_cast<unsigned>(std::stoul(v));}if(limit<1||limit>200||q.size()>256||utf8(q)!=q||(!after.empty()&&!key_ok(after,20)))throw Bad("invalid query");}catch(...){return {400,"invalid query\n"};}
    try{return {200,index.search(q,after,limit,d),"application/x-ndjson"};}catch(...){return {503,"query failed\n"};}
   }return {404,"not found\n"};
  }
 };
-void serve(int fd,Backend& app){net::io_context ctx;beast::tcp_stream stream(ctx);beast::error_code ec;stream.socket().assign(tcp::v4(),fd,ec);if(ec){::close(fd);return;}beast::flat_buffer buffer;http::request_parser<http::string_body> parser;parser.header_limit(8192);parser.body_limit(max_body);stream.expires_after(30s);http::async_read(stream,buffer,parser,[&](beast::error_code e,size_t){ec=e;});ctx.run();if(ec)return;auto req=parser.release();Result result;try{result=app.route(std::string(req.method_string()),std::string(req.target()),std::string(req[http::field::authorization]),req.body());}catch(...){result={500,"internal error\n"};}http::response<http::string_body> res{static_cast<http::status>(result.status),req.version()};res.set(http::field::content_type,result.type);res.keep_alive(false);res.body()=std::move(result.body);res.prepare_payload();ctx.restart();stream.expires_after(15s);http::async_write(stream,res,[&](beast::error_code,size_t){});ctx.run();stream.socket().shutdown(tcp::socket::shutdown_both,ec);}
+void serve(int fd,Backend& app){net::io_context ctx;beast::tcp_stream stream(ctx);beast::error_code ec;stream.socket().assign(tcp::v4(),fd,ec);if(ec){::close(fd);return;}beast::flat_buffer buffer;http::request_parser<http::string_body> parser;parser.header_limit(8192);parser.body_limit(max_body);stream.expires_after(30s);http::async_read(stream,buffer,parser,[&](beast::error_code e,size_t){ec=e;});ctx.run();if(ec)return;auto req=parser.release();Result result;try{result=app.route(std::string(req.method_string()),std::string(req.target()),std::string(req[http::field::authorization]),req.body());}catch(...){result={500,"internal error\n"};}http::response<http::string_body> res{static_cast<http::status>(result.status),req.version()};res.set(http::field::content_type,result.type);auto route_path=std::string(req.target());route_path=route_path.substr(0,route_path.find('?'));if(route_path=="/"||route_path=="/ui"){res.set("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");res.set("X-Content-Type-Options","nosniff");res.set("Referrer-Policy","no-referrer");res.set("Cache-Control","no-store");if(result.status==401)res.set(http::field::www_authenticate,"Basic realm=\"Bitmagnet search\", charset=\"UTF-8\"");if(result.status==405)res.set(http::field::allow,"GET");}res.keep_alive(false);res.body()=std::move(result.body);res.prepare_payload();ctx.restart();stream.expires_after(15s);http::async_write(stream,res,[&](beast::error_code,size_t){});ctx.run();stream.socket().shutdown(tcp::socket::shutdown_both,ec);}
 struct FakeObjects:Objects{int puts=0;bool fail=false;void put(const Record&,Deadline)override{++puts;if(fail)throw std::runtime_error("fake");}void ping(Deadline)override{if(fail)throw std::runtime_error("fake");}};
 struct FakeIndex:Index{Headers rows;int inserts=0;bool fail=false;Headers existing(const std::vector<Record>&,Deadline)override{return rows;}void insert(const std::vector<Record>& rs,Deadline)override{if(fail)throw std::runtime_error("fake");++inserts;for(auto& r:rs)rows[r.id]=r.digest;}std::string search(const std::string&,const std::string&,unsigned,Deadline)override{return "{}\n";}void ping(Deadline)override{}};
 void check(bool yes,const char* s){if(!yes)throw std::runtime_error(s);}

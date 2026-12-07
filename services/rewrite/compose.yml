@@ -56,6 +56,7 @@ services:
     environment:
       CLICKHOUSE_URL: http://clickhouse:8123
       INDEX_SCHEMA: ${INDEX_SCHEMA:-v2}
+      UI_PASSWORD: ${UI_PASSWORD:-}
       CLICKHOUSE_USER: rewrite
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set a unique password}
       S3_ENDPOINT: minio:9000

@@ -22,3 +22,7 @@ add_executable(metadata-test metadata_test.cpp)
 target_link_libraries(metadata-test PRIVATE PkgConfig::ZSTD)
 target_compile_options(metadata-test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME metadata-codec COMMAND metadata-test)
+
+add_executable(webui-test webui_test.cpp)
+target_compile_options(webui-test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME webui-renderer COMMAND webui-test)

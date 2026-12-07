@@ -5,3 +5,5 @@
 !test_http.py
 !metadata.hpp
 !metadata_test.cpp
+!webui.hpp
+!webui_test.cpp
